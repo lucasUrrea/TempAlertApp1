@@ -9,219 +9,287 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
-import android.widget.Button
-import android.widget.TextView
-import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import com.android.volley.Request
 import com.android.volley.toolbox.StringRequest
 import com.android.volley.toolbox.Volley
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
-import java.io.InputStream
 import java.util.*
 
-class MainActivity : AppCompatActivity() {
+// --- MODELO DE DATOS Y ESTADO ---
+data class SensorData(val temp: String = "--", val humidity: String = "--", val light: String = "--")
 
-    // --- CONFIGURACIÓN ---
-    private val deviceAddress = "98:D3:31:F5:28:44" // ¡REEMPLAZA ESTO!
+enum class ConnectionState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    ERROR
+}
+
+// --- VIEWMODEL: Contiene toda la lógica de la aplicación ---
+class BluetoothViewModel : ViewModel() {
+
+    // --- Configuración ---
+    private val deviceAddress = "00:23:09:01:5E:72"
     private val myUUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
     private val writeApiKey = "04CBV2OBTS92WYFT"
 
-    // --- Variables de interfaz ---
-    private lateinit var txtStatus: TextView
-    private lateinit var txtTemp: TextView
-    private lateinit var txtLuz: TextView
-    private lateinit var btnConnect: Button
+    // --- Estado de la UI (observado por Compose) ---
+    private val _sensorData = MutableStateFlow(SensorData())
+    val sensorData: StateFlow<SensorData> = _sensorData.asStateFlow()
 
-    // --- Variables Bluetooth ---
+    private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+
+    // --- Lógica de Bluetooth ---
     private var btSocket: BluetoothSocket? = null
-    private var isConnected = false
-    private val bluetoothAdapter: BluetoothAdapter? by lazy {
-        val bluetoothManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        bluetoothManager.adapter
+
+    fun connect(adapter: BluetoothAdapter?) {
+        if (adapter == null || !adapter.isEnabled) {
+            _errorMessage.value = "Bluetooth no está activado."
+            return
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                _connectionState.value = ConnectionState.CONNECTING
+                val device = adapter.getRemoteDevice(deviceAddress)
+                // ** LA LÍNEA CLAVE CAMBIADA **
+                // Usar createInsecureRfcommSocketToServiceRecord para mayor compatibilidad
+                btSocket = device.createInsecureRfcommSocketToServiceRecord(myUUID)
+                btSocket?.connect()
+
+                withContext(Dispatchers.Main) {
+                    _connectionState.value = ConnectionState.CONNECTED
+                }
+
+                listenForData()
+
+            } catch (e: Exception) {
+                Log.e("BluetoothVM", "Error en la conexión", e)
+                val message = if (e is SecurityException) "Error de permisos de Bluetooth." else "No se pudo conectar. Verifique la MAC y que el dispositivo esté encendido."
+                _connectionState.value = ConnectionState.ERROR
+                _errorMessage.value = message
+            }
+        }
     }
-    
-    // --- Constantes ---
-    companion object {
-        private const val PERMISSION_REQUEST_CODE = 101
+
+    private fun listenForData() {
+        val reader = btSocket?.inputStream?.bufferedReader()
+        if (reader == null) {
+            _connectionState.value = ConnectionState.ERROR
+            _errorMessage.value = "No se pudo obtener el stream de datos."
+            return
+        }
+
+        while (_connectionState.value == ConnectionState.CONNECTED) {
+            try {
+                val line = reader.readLine()
+                if (line == null) {
+                    Log.d("BluetoothVM", "Stream cerrado, desconectando.")
+                    break
+                }
+
+                val parts = line.trim().split(",")
+                if (parts.size >= 3) {
+                    _sensorData.value = SensorData(temp = parts[0], humidity = parts[1], light = parts[2])
+                } else {
+                    Log.w("BluetoothVM", "Línea recibida con formato incorrecto: $line")
+                }
+
+            } catch (e: IOException) {
+                Log.e("BluetoothVM", "Error leyendo datos, desconectando.", e)
+                break
+            }
+        }
+        disconnect()
+    }
+
+    fun disconnect() {
+        try {
+            btSocket?.close()
+        } catch (e: IOException) {
+            Log.e("BluetoothVM", "Error al cerrar socket", e)
+        }
+        btSocket = null
+        _connectionState.value = ConnectionState.DISCONNECTED
+        _sensorData.value = SensorData() // Resetea los datos al desconectar
+    }
+
+    fun sendToCloud(context: Context, data: SensorData) {
+        val url = "https://api.thingspeak.com/update?api_key=$writeApiKey&field1=${data.temp}&field2=${data.humidity}&field3=${data.light}"
+        val queue = Volley.newRequestQueue(context)
+        val stringRequest = StringRequest(Request.Method.GET, url,
+            { response -> Log.d("Cloud", "Dato subido: $response") },
+            { error -> Log.e("Cloud", "Error subiendo: ${error.message}") }
+        )
+        queue.add(stringRequest)
+    }
+}
+
+// --- ACTIVITY: Punto de entrada de la app ---
+class MainActivity : ComponentActivity() {
+
+    private val bluetoothViewModel: BluetoothViewModel by viewModels()
+    private val bluetoothManager by lazy { getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager }
+    private val bluetoothAdapter by lazy { bluetoothManager.adapter }
+
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        if (permissions.values.all { it }) {
+            bluetoothViewModel.connect(bluetoothAdapter)
+        } else {
+            // Aquí podrías mostrar un mensaje al usuario explicando por qué necesitas los permisos
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
-
-        txtStatus = findViewById(R.id.txtStatus)
-        txtTemp = findViewById(R.id.txtTemp)
-        txtLuz = findViewById(R.id.txtLuz)
-        btnConnect = findViewById(R.id.btnConnect)
-
-        btnConnect.setOnClickListener {
-            if (isConnected) {
-                disconnectBluetooth()
-            } else {
-                checkPermissionsAndConnect()
+        setContent {
+            MaterialTheme {
+                MainScreen(
+                    viewModel = bluetoothViewModel,
+                    onConnectClick = { requestPermissionsAndConnect() },
+                    onDisconnectClick = { bluetoothViewModel.disconnect() }
+                )
             }
         }
     }
 
-    private fun checkPermissionsAndConnect() {
-        if (bluetoothAdapter == null) {
-            Toast.makeText(this, "Bluetooth no disponible en este dispositivo", Toast.LENGTH_SHORT).show()
-            return
-        }
-
+    private fun requestPermissionsAndConnect() {
         val requiredPermissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
-                Manifest.permission.BLUETOOTH_SCAN,
-                Manifest.permission.BLUETOOTH_CONNECT
-            )
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
         } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION) // Necesario para escanear en versiones antiguas
         }
 
         val missingPermissions = requiredPermissions.filter {
-            ActivityCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
 
-        if (missingPermissions.isNotEmpty()) {
-            ActivityCompat.requestPermissions(this, missingPermissions.toTypedArray(), PERMISSION_REQUEST_CODE)
+        if (missingPermissions.isEmpty()) {
+            bluetoothViewModel.connect(bluetoothAdapter)
         } else {
-            startBluetoothConnection()
+            requestPermissionLauncher.launch(missingPermissions.toTypedArray())
         }
     }
+}
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == PERMISSION_REQUEST_CODE) {
-            if (grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-                startBluetoothConnection()
-            } else {
-                Toast.makeText(this, "Se requieren permisos de Bluetooth para conectar", Toast.LENGTH_LONG).show()
+// --- UI: Componentes de Compose ---
+@Composable
+fun MainScreen(viewModel: BluetoothViewModel, onConnectClick: () -> Unit, onDisconnectClick: () -> Unit) {
+    val connectionState by viewModel.connectionState.collectAsState()
+    val sensorData by viewModel.sensorData.collectAsState()
+    val errorMessage by viewModel.errorMessage.collectAsState()
+    val context = LocalContext.current
+
+    var lastCloudUpdateTimestamp by remember { mutableStateOf(0L) }
+    val CLOUD_UPDATE_INTERVAL_MS = 20000L // 20 segundos
+
+    // Efecto para subir a la nube cuando los datos cambian
+    LaunchedEffect(sensorData) {
+        // Solo subir si hay datos reales y ha pasado el intervalo de tiempo
+        if (sensorData.temp != "--") {
+            val currentTime = System.currentTimeMillis()
+            if (currentTime - lastCloudUpdateTimestamp > CLOUD_UPDATE_INTERVAL_MS) {
+                viewModel.sendToCloud(context, sensorData)
+                lastCloudUpdateTimestamp = currentTime
             }
         }
     }
-    
-    private fun startBluetoothConnection() {
-        // This check is required by the linter, even though we check before calling this function.
-        val hasPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED &&
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
-        } else {
-            ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        }
 
-        if (!hasPermission) {
-             Toast.makeText(this, "Permisos insuficientes", Toast.LENGTH_SHORT).show()
-            return
-        }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
 
-        if (!bluetoothAdapter!!.isEnabled) {
-            Toast.makeText(this, "Por favor, activa el Bluetooth", Toast.LENGTH_SHORT).show()
-            // Here you could also request to enable Bluetooth using an Intent
-            return
-        }
+        StatusSection(connectionState)
+        Spacer(Modifier.height(30.dp))
+        ConnectionButton(connectionState, onConnectClick, onDisconnectClick)
+        Spacer(Modifier.height(40.dp))
 
-        txtStatus.text = "Estado: Conectando..."
+        SensorDisplay(sensorData)
 
-        Thread {
-            try {
-                val device = bluetoothAdapter!!.getRemoteDevice(deviceAddress)
-                btSocket = device.createRfcommSocketToServiceRecord(myUUID)
-                btSocket?.connect() // This call requires BLUETOOTH_CONNECT permission
-                isConnected = true
-
-                runOnUiThread {
-                    txtStatus.text = "Estado: CONECTADO"
-                    btnConnect.text = "Desconectar"
-                    Toast.makeText(this, "Conexión exitosa", Toast.LENGTH_SHORT).show()
-                }
-                
-                leerDatos()
-
-            } catch (e: IOException) {
-                isConnected = false
-                e.printStackTrace()
-                runOnUiThread {
-                    txtStatus.text = "Estado: Error de conexión"
-                    Toast.makeText(this, "No se pudo conectar. Revisa la MAC y enciende el HC-05", Toast.LENGTH_LONG).show()
-                }
-            } catch (e: SecurityException) {
-                isConnected = false
-                e.printStackTrace()
-                runOnUiThread {
-                    txtStatus.text = "Estado: Error de permisos"
-                    Toast.makeText(this, "Error de permisos de Bluetooth. Revisa la configuración.", Toast.LENGTH_LONG).show()
-                }
-            }
-        }.start()
-    }
-
-    private fun leerDatos() {
-        val inputStream: InputStream? = btSocket?.inputStream
-        val buffer = ByteArray(1024)
-        var bytes: Int
-
-        // Loop while connected
-        while (isConnected) {
-            try {
-                if (inputStream!!.available() > 0) {
-                    bytes = inputStream.read(buffer)
-                    val mensaje = String(buffer, 0, bytes)
-                    val mensajeLimpio = mensaje.trim()
-
-                    if (mensajeLimpio.contains(",")) {
-                        val partes = mensajeLimpio.split(",")
-                        if (partes.size >= 2) {
-                            val temp = partes[0]
-                            val luz = partes[1]
-
-                            runOnUiThread {
-                                txtTemp.text = "$temp °C"
-                                txtLuz.text = luz
-                                enviarAThingSpeak(temp, luz)
-                            }
-                        }
-                    }
-                } else {
-                    // Small delay to prevent busy-waiting
-                    Thread.sleep(100) 
-                }
-            } catch (e: IOException) {
-                e.printStackTrace()
-                disconnectBluetooth()
-                break
-            }
+        errorMessage?.let {
+            Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 16.dp))
         }
     }
-    
-    private fun disconnectBluetooth() {
-        try {
-            btSocket?.close()
-            isConnected = false
-            runOnUiThread {
-                txtStatus.text = "Estado: Desconectado"
-                btnConnect.text = "Conectar al HC-05"
-                txtTemp.text = "-- °C"
-                txtLuz.text = "--"
-                Toast.makeText(this, "Desconectado", Toast.LENGTH_SHORT).show()
-            }
-        } catch (e: IOException) {
-            e.printStackTrace()
-        }
-    }
+}
 
-    private fun enviarAThingSpeak(temp: String, luz: String) {
-        val url = "https://api.thingspeak.com/update?api_key=$writeApiKey&field1=$temp&field2=$luz"
-        val queue = Volley.newRequestQueue(this)
-        val stringRequest = StringRequest(Request.Method.GET, url,
-            { response ->
-                Log.d("Cloud", "Datos subidos: $response")
-            },
-            { error ->
-                Log.e("Cloud", "Error subiendo: ${error.message}")
-            }
-        )
-        queue.add(stringRequest)
+@Composable
+fun StatusSection(connectionState: ConnectionState) {
+    val (text, color) = when (connectionState) {
+        ConnectionState.DISCONNECTED -> "Estado: Desconectado" to MaterialTheme.colorScheme.onSurface
+        ConnectionState.CONNECTING -> "Estado: Conectando..." to Color.Blue
+        ConnectionState.CONNECTED -> "Estado: CONECTADO" to Color(0xFF4CAF50)
+        ConnectionState.ERROR -> "Estado: Error" to MaterialTheme.colorScheme.error
+    }
+    Text(text = text, fontSize = 20.sp, color = color, fontWeight = FontWeight.Bold)
+}
+
+@Composable
+fun ConnectionButton(connectionState: ConnectionState, onConnect: () -> Unit, onDisconnect: () -> Unit) {
+    Button(
+        onClick = if (connectionState == ConnectionState.CONNECTED) onDisconnect else onConnect,
+        enabled = connectionState != ConnectionState.CONNECTING // Deshabilitar mientras se conecta
+    ) {
+        val buttonText = if (connectionState == ConnectionState.CONNECTED) "Desconectar" else "Conectar"
+        Text(buttonText)
+    }
+}
+
+@Composable
+fun SensorDisplay(data: SensorData) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        SensorValue(label = "TEMPERATURA", value = "${data.temp} °C", color = Color(0xFFD32F2F))
+        Spacer(Modifier.height(24.dp))
+        SensorValue(label = "HUMEDAD", value = "${data.humidity} %", color = Color(0xFF03A9F4))
+        Spacer(Modifier.height(24.dp))
+        SensorValue(label = "NIVEL DE LUZ", value = data.light, color = Color(0xFFFFC107))
+    }
+}
+
+@Composable
+fun SensorValue(label: String, value: String, color: Color) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(text = label, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text(text = value, fontSize = 48.sp, color = color, fontWeight = FontWeight.Light)
+    }
+}
+
+@Preview(showBackground = true)
+@Composable
+fun DefaultPreview() {
+    MaterialTheme {
+        val mockViewModel = BluetoothViewModel()
+        MainScreen(viewModel = mockViewModel, onConnectClick = {}, onDisconnectClick = {})
     }
 }

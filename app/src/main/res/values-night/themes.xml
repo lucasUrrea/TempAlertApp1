@@ -1,7 +1,10 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Base application theme. -->
-    <style name="Base.Theme.TempAlertApp" parent="Theme.Material3.DayNight.NoActionBar">
-        <!-- Customize your dark theme here. -->
-        <!-- <item name="colorPrimary">@color/my_dark_primary</item> -->
-    </style>
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!--
+      Este es un tema base que se usará para la pantalla de inicio (splash screen).
+      Tu tema de Compose (definido en Kotlin) lo sobreescribirá para la UI principal de la app.
+    -->
+    <style name="Theme.TempAlertApp" parent="android:Theme.Material.Light.NoActionBar" />
+
 </resources>
